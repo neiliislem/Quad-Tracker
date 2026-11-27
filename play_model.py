@@ -8,11 +8,13 @@ Usage:
 """
 
 import argparse
+import os
 import time
 
 import numpy as np
 import mujoco.viewer
 from stable_baselines3 import PPO
+from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 
 from env import QuadEnv
 
@@ -21,6 +23,8 @@ def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument("--model", type=str, required=True,
                     help="Path to a saved SB3 model .zip file")
+    p.add_argument("--vecnorm", type=str, default=None,
+                    help="Optional path to vecnormalize.pkl (auto-detected beside model if omitted)")
     p.add_argument("--xml", type=str, default="skydio_x2/scene.xml",
                     help="Path to the MJCF model file (must match what the model was trained on)")
     p.add_argument("--episodes", type=int, default=10,
@@ -37,6 +41,9 @@ def parse_args():
                          "0.25 = quarter speed (slow motion), 2.0 = double speed.")
     p.add_argument("--device", type=str, default="cpu",
                     help="Device to run inference on (cpu is fine and usually faster for play)")
+    p.add_argument("--target_vel", type=float, nargs=3, default=None,
+                    metavar=("VX", "VY", "VZ"),
+                    help="Constant velocity (m/s) to continuously move the target in a direction, e.g. --target_vel 0.5 0 0")
     return p.parse_args()
 
 def show_marker(viewer, pos, idx=0, radius=0.02, rgba=(1, 0, 0, 1)):
@@ -58,18 +65,37 @@ def show_marker(viewer, pos, idx=0, radius=0.02, rgba=(1, 0, 0, 1)):
 def main():
     args = parse_args()
 
-    env = QuadEnv(xml_path=args.xml)
+    env = QuadEnv(xml_path=args.xml, target_velocity=args.target_vel)
     model = PPO.load(args.model, device=args.device)
+
+    vecnorm_path = args.vecnorm
+    if vecnorm_path is None:
+        candidate = os.path.join(os.path.dirname(os.path.abspath(args.model)), "vecnormalize.pkl")
+        if os.path.exists(candidate):
+            vecnorm_path = candidate
+
+    vec_norm = None
+    if vecnorm_path and os.path.exists(vecnorm_path):
+        dummy = DummyVecEnv([lambda: QuadEnv(xml_path=args.xml)])
+        vec_norm = VecNormalize.load(vecnorm_path, dummy)
+        vec_norm.training = False
+        vec_norm.norm_reward = False
+        print(f"Loaded VecNormalize stats from {vecnorm_path}")
 
     print(f"Loaded model from {args.model}")
     print(f"Running {args.episodes} episode(s), deterministic={args.deterministic}")
 
     with mujoco.viewer.launch_passive(env.model, env.data) as viewer:
         for ep in range(args.episodes):
-            obs, info = env.reset(seed=args.seed)
+            ep_seed = None if args.seed is None else args.seed + ep
+            obs, info = env.reset(seed=ep_seed)
             target = info["target_pos"]
-            print(f"\nEpisode {ep + 1}/{args.episodes} | target = "
-                  f"[{target[0]:.2f}, {target[1]:.2f}, {target[2]:.2f}]")
+            vel_str = (
+                f" | target_vel = [{args.target_vel[0]:.2f}, {args.target_vel[1]:.2f}, {args.target_vel[2]:.2f}] m/s"
+                if args.target_vel is not None else ""
+            )
+            print(f"\nEpisode {ep + 1}/{args.episodes} | start target = "
+                  f"[{target[0]:.2f}, {target[1]:.2f}, {target[2]:.2f}]{vel_str}")
 
             ep_reward = 0.0
             ep_len = 0
@@ -79,25 +105,31 @@ def main():
                 if not viewer.is_running():
                     print("Viewer closed, exiting.")
                     env.close()
+                    if vec_norm is not None:
+                        vec_norm.close()
                     return
 
-                action, _states = model.predict(obs, deterministic=args.deterministic)
+                obs_in = vec_norm.normalize_obs(obs) if vec_norm is not None else obs
+                action, _states = model.predict(obs_in, deterministic=args.deterministic)
                 obs, reward, terminated, truncated, info = env.step(action)
 
                 ep_reward += reward
                 ep_len += 1
-                show_marker(viewer,target)
+                target = info["target_pos"]
+                show_marker(viewer, target)
 
 
                 viewer.sync()
                 if args.realtime:
-                    time.sleep(env.sim_dt)
+                    time.sleep(env.sim_dt / max(args.speed, 1e-3))
 
             reason = "crashed/flew away/flipped" if terminated else "time limit reached"
             print(f"  episode reward: {ep_reward:.2f} | length: {ep_len} steps | "
                   f"ended: {reason} | final pos error: {info['pos_error_norm']:.3f} m")
 
     env.close()
+    if vec_norm is not None:
+        vec_norm.close()
 
 
 if __name__ == "__main__":
